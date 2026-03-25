@@ -167,6 +167,41 @@ def list_available_providers() -> list[dict[str, str]]:
             "aliases": alias_list,
             "authenticated": has_creds,
         })
+
+    # Custom OpenAI-compatible endpoint (config and/or OPENAI_BASE_URL)
+    custom_authed = False
+    try:
+        import os
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        m = cfg.get("model")
+        if isinstance(m, dict) and m.get("provider", "").strip().lower() == "custom":
+            custom_authed = bool(
+                (m.get("base_url") or "").strip()
+                or os.getenv("OPENAI_BASE_URL", "").strip()
+            )
+        elif os.getenv("OPENAI_BASE_URL", "").strip():
+            custom_authed = bool(
+                os.getenv("OPENAI_API_KEY", "").strip()
+                or os.getenv("OPENROUTER_API_KEY", "").strip()
+            )
+        cps = cfg.get("custom_providers")
+        if isinstance(cps, list) and cps:
+            for entry in cps:
+                if isinstance(entry, dict) and (entry.get("base_url") or "").strip():
+                    custom_authed = True
+                    break
+    except Exception:
+        pass
+    if custom_authed:
+        result.append({
+            "id": "custom",
+            "label": _PROVIDER_LABELS.get("custom", "Custom endpoint"),
+            "aliases": [],
+            "authenticated": True,
+        })
+
     return result
 
 
@@ -344,6 +379,44 @@ def provider_label(provider: Optional[str]) -> str:
     return _PROVIDER_LABELS.get(normalized, original or "OpenRouter")
 
 
+def _provider_model_ids_custom() -> list[str]:
+    """Fetch model IDs from the active custom OpenAI-compatible ``/v1/models`` endpoint."""
+    import os
+
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    candidates: list[tuple[str, str]] = []
+    env_url = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
+    env_key = (
+        os.getenv("OPENAI_API_KEY", "").strip()
+        or os.getenv("OPENROUTER_API_KEY", "").strip()
+    )
+    if env_url:
+        candidates.append((env_url, env_key))
+    try:
+        rt = resolve_runtime_provider(requested=None)
+        bu = (rt.get("base_url") or "").strip().rstrip("/")
+        ak = (rt.get("api_key") or "").strip()
+        if bu and "openrouter.ai" not in bu:
+            if not any(c[0] == bu for c in candidates):
+                candidates.append((bu, ak))
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    for base_url, api_key in candidates:
+        if not base_url or base_url in seen:
+            continue
+        seen.add(base_url)
+        try:
+            live = fetch_api_models(api_key, base_url, timeout=8.0)
+            if live:
+                return [m for m in live if m]
+        except Exception:
+            continue
+    return []
+
+
 def provider_model_ids(provider: Optional[str]) -> list[str]:
     """Return the best known model catalog for a provider.
 
@@ -353,6 +426,11 @@ def provider_model_ids(provider: Optional[str]) -> list[str]:
     normalized = normalize_provider(provider)
     if normalized == "openrouter":
         return model_ids()
+    if normalized == "custom":
+        live = _provider_model_ids_custom()
+        if live:
+            return live
+        return []
     if normalized == "openai-codex":
         from hermes_cli.codex_models import get_codex_model_ids
 
@@ -457,7 +535,11 @@ def probe_api_models(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
                 return {
-                    "models": [m.get("id", "") for m in data.get("data", [])],
+                    "models": [
+                        m.get("id", "")
+                        for m in data.get("data", [])
+                        if m.get("id")
+                    ],
                     "probed_url": url,
                     "resolved_base_url": candidate_base.rstrip("/"),
                     "suggested_base_url": alternate_base if alternate_base != candidate_base else normalized,

@@ -1165,12 +1165,17 @@ def _model_flow_custom(config):
     _save_custom_provider(effective_url, effective_key, model_name or "")
 
 
-def _save_custom_provider(base_url, api_key="", model=""):
+def _save_custom_provider(base_url, api_key="", model="", provider_name=None):
     """Save a custom endpoint to custom_providers in config.yaml.
 
-    Deduplicates by base_url — if the URL already exists, updates the
-    model name but doesn't add a duplicate entry.
-    Auto-generates a display name from the URL hostname.
+    When *provider_name* matches an existing entry's ``name``, only that row is
+    updated (same *base_url* as other entries is allowed — e.g. multiple
+    LiteLLM presets).
+
+    Otherwise deduplicates by *base_url*: if the URL already exists, updates the
+    first matching entry's model and does not add a duplicate row.
+
+    Auto-generates a display name from the URL hostname when appending a new row.
     """
     from hermes_cli.config import load_config, save_config
 
@@ -1179,7 +1184,16 @@ def _save_custom_provider(base_url, api_key="", model=""):
     if not isinstance(providers, list):
         providers = []
 
-    # Check if this URL is already saved — update model if so
+    if provider_name:
+        for entry in providers:
+            if isinstance(entry, dict) and entry.get("name") == provider_name:
+                if model and entry.get("model") != model:
+                    entry["model"] = model
+                    cfg["custom_providers"] = providers
+                    save_config(cfg)
+                return
+
+    # No named match — update first entry with this base_url (legacy behavior)
     for entry in providers:
         if isinstance(entry, dict) and entry.get("base_url", "").rstrip("/") == base_url.rstrip("/"):
             if model and entry.get("model") != model:
@@ -1377,7 +1391,7 @@ def _model_flow_named_custom(config, provider_info):
     deactivate_provider()
 
     # Save model name to the custom_providers entry for next time
-    _save_custom_provider(base_url, api_key, model_name)
+    _save_custom_provider(base_url, api_key, model_name, provider_name=name)
 
     print(f"\n✅ Model set to: {model_name}")
     print(f"   Provider: {name} ({base_url})")
